@@ -1,0 +1,254 @@
+name: Build Andebr
+on:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch api submodule over https
+        run: |
+          sed -i 's|git@github.com:|https://github.com/|' .gitmodules
+          git submodule sync
+          git submodule update --init --recursive
+      - name: Apply Andebr patch
+        run: |
+          cat > /tmp/andebr.patch <<'ANDEBR_EOF'
+          diff -ruN orig/manager/src/main/AndroidManifest.xml andebr/manager/src/main/AndroidManifest.xml
+          --- orig/manager/src/main/AndroidManifest.xml	2026-12-12 07:35:36.854202746 +0000
+          +++ andebr/manager/src/main/AndroidManifest.xml	2026-12-12 07:07:22.081880493 +0000
+          @@ -175,6 +175,11 @@
+                       android:exported="true"
+                       android:multiprocess="false"
+                       android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
+          +        <activity
+          +            android:name=".shell.TerminalActivity"
+          +            android:exported="false"
+          +            android:label="@string/terminal_title"
+          +            android:windowSoftInputMode="adjustResize" />
+               </application>
+ 
+           </manifest>
+          diff -ruN orig/manager/src/main/java/moe/shizuku/manager/ShizukuApplication.kt andebr/manager/src/main/java/moe/shizuku/manager/ShizukuApplication.kt
+          --- orig/manager/src/main/java/moe/shizuku/manager/ShizukuApplication.kt	2026-12-12 07:35:36.854292908 +0000
+          +++ andebr/manager/src/main/java/moe/shizuku/manager/ShizukuApplication.kt	2026-12-12 07:07:22.084797478 +0000
+          @@ -39,6 +39,28 @@
+                   super.onCreate()
+                   application = this
+                   init(this)
+          +        registerWifiReconnect()
+               }
+ 
+          +
+          +    private fun registerWifiReconnect() {
+          +        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+          +        val cm = getSystemService(android.net.ConnectivityManager::class.java) ?: return
+          +        val request = android.net.NetworkRequest.Builder()
+          +            .addTransportType(android.net.NetworkCapabilities.TRANSPORT_WIFI)
+          +            .build()
+          +        cm.registerNetworkCallback(request, object : android.net.ConnectivityManager.NetworkCallback() {
+          +            override fun onAvailable(network: android.net.Network) {
+          +                if (!ShizukuSettings.getPreferences().getBoolean("reconnect_on_wifi", true)) return
+          +                if (ShizukuSettings.getLastLaunchMode() != ShizukuSettings.LaunchMethod.ADB) return
+          +                if (rikka.shizuku.Shizuku.pingBinder()) return
+          +                Thread {
+          +                    Thread.sleep(2000)
+          +                    if (!rikka.shizuku.Shizuku.pingBinder()) {
+          +                        moe.shizuku.manager.adb.AdbStarter.startServer(this@ShizukuApplication)
+          +                    }
+          +                }.start()
+          +            }
+          +        })
+          +    }
+           }
+          diff -ruN orig/manager/src/main/java/moe/shizuku/manager/adb/AdbStarter.kt andebr/manager/src/main/java/moe/shizuku/manager/adb/AdbStarter.kt
+          --- orig/manager/src/main/java/moe/shizuku/manager/adb/AdbStarter.kt	1970-01-01 00:00:00.000000000 +0000
+          +++ andebr/manager/src/main/java/moe/shizuku/manager/adb/AdbStarter.kt	2026-12-12 07:07:22.087483722 +0000
+          @@ -0,0 +1,51 @@
+          +package moe.shizuku.manager.adb
+          +
+          +import android.Manifest.permission.WRITE_SECURE_SETTINGS
+          +import android.content.Context
+          +import android.content.pm.PackageManager
+          +import android.provider.Settings
+          +import moe.shizuku.manager.ShizukuSettings
+          +import moe.shizuku.manager.starter.Starter
+          +import java.util.concurrent.CountDownLatch
+          +import java.util.concurrent.TimeUnit
+          +
+          +/** Runs shell commands over the device's own wireless-debugging ADB endpoint. Call off the main thread. */
+          +object AdbStarter {
+          +
+          +    fun enableWirelessDebugging(context: Context) {
+          +        if (context.checkSelfPermission(WRITE_SECURE_SETTINGS) != PackageManager.PERMISSION_GRANTED) return
+          +        val cr = context.contentResolver
+          +        Settings.Global.putInt(cr, "adb_wifi_enabled", 1)
+          +        Settings.Global.putInt(cr, Settings.Global.ADB_ENABLED, 1)
+          +    }
+          +
+          +    fun exec(context: Context, command: String, timeoutSec: Long = 5, onOutput: ((ByteArray) -> Unit)? = null): Boolean {
+          +        var port = -1
+          +        val latch = CountDownLatch(1)
+          +        val mdns = AdbMdns(context, AdbMdns.TLS_CONNECT) { p ->
+          +            if (p <= 0) return@AdbMdns
+          +            port = p
+          +            latch.countDown()
+          +        }
+          +        mdns.start()
+          +        latch.await(timeoutSec, TimeUnit.SECONDS)
+          +        mdns.stop()
+          +        if (port <= 0) return false
+          +        return try {
+          +            val key = AdbKey(PreferenceAdbKeyStore(ShizukuSettings.getPreferences()), "andebr")
+          +            AdbClient("127.0.0.1", port, key).use {
+          +                it.connect()
+          +                it.shellCommand(command, onOutput)
+          +            }
+          +            true
+          +        } catch (e: Exception) {
+          +            onOutput?.invoke("error: ${e.message}\n".toByteArray())
+          +            false
+          +        }
+          +    }
+          +
+          +    fun startServer(context: Context): Boolean {
+          +        enableWirelessDebugging(context)
+          +        return exec(context, Starter.internalCommand)
+          +    }
+          +}
+          diff -ruN orig/manager/src/main/java/moe/shizuku/manager/home/TerminalViewHolder.kt andebr/manager/src/main/java/moe/shizuku/manager/home/TerminalViewHolder.kt
+          --- orig/manager/src/main/java/moe/shizuku/manager/home/TerminalViewHolder.kt	2026-12-12 07:35:36.854800403 +0000
+          +++ andebr/manager/src/main/java/moe/shizuku/manager/home/TerminalViewHolder.kt	2026-12-12 07:07:22.084621610 +0000
+          @@ -43,6 +43,6 @@
+               }
+ 
+               override fun onClick(v: View) {
+          -        v.context.startActivity(Intent(v.context, ShellTutorialActivity::class.java))
+          +        v.context.startActivity(Intent(v.context, moe.shizuku.manager.shell.TerminalActivity::class.java))
+               }
+           }
+          diff -ruN orig/manager/src/main/java/moe/shizuku/manager/shell/TerminalActivity.kt andebr/manager/src/main/java/moe/shizuku/manager/shell/TerminalActivity.kt
+          --- orig/manager/src/main/java/moe/shizuku/manager/shell/TerminalActivity.kt	1970-01-01 00:00:00.000000000 +0000
+          +++ andebr/manager/src/main/java/moe/shizuku/manager/shell/TerminalActivity.kt	2026-12-12 07:07:22.088316836 +0000
+          @@ -0,0 +1,71 @@
+          +package moe.shizuku.manager.shell
+          +
+          +import android.os.Bundle
+          +import android.text.method.ScrollingMovementMethod
+          +import android.view.Gravity
+          +import android.view.inputmethod.EditorInfo
+          +import android.widget.Button
+          +import android.widget.EditText
+          +import android.widget.LinearLayout
+          +import android.widget.ScrollView
+          +import android.widget.TextView
+          +import androidx.appcompat.app.AppCompatActivity
+          +import moe.shizuku.manager.R
+          +import moe.shizuku.manager.adb.AdbStarter
+          +
+          +class TerminalActivity : AppCompatActivity() {
+          +
+          +    private lateinit var output: TextView
+          +    private lateinit var scroll: ScrollView
+          +    private lateinit var input: EditText
+          +
+          +    override fun onCreate(savedInstanceState: Bundle?) {
+          +        super.onCreate(savedInstanceState)
+          +        title = getString(R.string.terminal_title)
+          +        val pad = (12 * resources.displayMetrics.density).toInt()
+          +
+          +        output = TextView(this).apply {
+          +            typeface = android.graphics.Typeface.MONOSPACE
+          +            textSize = 12f
+          +            setTextIsSelectable(true)
+          +        }
+          +        scroll = ScrollView(this).apply { addView(output) }
+          +        input = EditText(this).apply {
+          +            hint = getString(R.string.terminal_hint)
+          +            setSingleLine()
+          +            imeOptions = EditorInfo.IME_ACTION_SEND
+          +            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+          +        }
+          +        val run = Button(this).apply { text = getString(R.string.terminal_run) }
+          +        val bar = LinearLayout(this).apply {
+          +            orientation = LinearLayout.HORIZONTAL
+          +            gravity = Gravity.CENTER_VERTICAL
+          +            addView(input); addView(run)
+          +        }
+          +        setContentView(LinearLayout(this).apply {
+          +            orientation = LinearLayout.VERTICAL
+          +            setPadding(pad, pad, pad, pad)
+          +            addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+          +            addView(bar)
+          +        })
+          +
+          +        run.setOnClickListener { submit() }
+          +        input.setOnEditorActionListener { _, _, _ -> submit(); true }
+          +    }
+          +
+          +    private fun append(text: String) = runOnUiThread {
+          +        output.append(text)
+          +        scroll.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+          +    }
+          +
+          +    private fun submit() {
+          +        val cmd = input.text.toString().trim()
+          +        if (cmd.isEmpty()) return
+          +        input.text.clear()
+          +        append("$ $cmd\n")
+          +        Thread {
+          +            val ok = AdbStarter.exec(this, cmd, 6) { append(String(it)) }
+          +            if (!ok) append("[could not reach wireless debugging; is it on and paired?]\n")
+          +        }.start()
+          +    }
+          +}
+          diff -ruN orig/manager/src/main/res/values/strings.xml andebr/manager/src/main/res/values/strings.xml
+          --- orig/manager/src/main/res/values/strings.xml	2026-12-12 07:35:36.859685433 +0000
+          +++ andebr/manager/src/main/res/values/strings.xml	2026-12-12 07:07:22.052172031 +0000
+          @@ -1,5 +1,5 @@
+           <resources>
+          -    <string name="app_name" translatable="false">Shizuku</string>
+          +    <string name="app_name" translatable="false">Andebr</string>
+ 
+               <!-- To translators: you can leave your here -->
+               <string name="translation_contributors" />
+          @@ -166,4 +166,9 @@
+               <string name="dialog_requesting_legacy_message"><![CDATA[<b>%1$s</b> has modern Shizuku support, but it\'s requesting legacy Shizuku. This could because Shizuku is not running, please check in Shizuku app.<p>Legacy Shizuku has been deprecated since March 2019.]]></string>
+               <string name="dialog_requesting_legacy_button_open_shizuku">Open Shizuku</string>
+ 
+          +    <string name="settings_reconnect_wifi">Auto-reconnect on Wi-Fi</string>
+          +    <string name="settings_reconnect_wifi_summary">Restart the service automatically when Wi-Fi connects (needs WRITE_SECURE_SETTINGS, Android 13+)</string>
+          +    <string name="terminal_title">Andebr Terminal</string>
+          +    <string name="terminal_hint">Enter shell command</string>
+          +    <string name="terminal_run">Run</string>
+           </resources>
+          diff -ruN orig/manager/src/main/res/xml/settings.xml andebr/manager/src/main/res/xml/settings.xml
+          --- orig/manager/src/main/res/xml/settings.xml	2026-12-12 07:35:36.859848258 +0000
+          +++ andebr/manager/src/main/res/xml/settings.xml	2026-12-12 07:07:22.081735034 +0000
+          @@ -10,6 +10,12 @@
+                       android:summary="@string/settings_start_on_boot_summary"
+                       android:title="@string/settings_start_on_boot" />
+ 
+          +        <rikka.material.preference.MaterialSwitchPreference
+          +            android:defaultValue="true"
+          +            android:key="reconnect_on_wifi"
+          +            android:summary="@string/settings_reconnect_wifi_summary"
+          +            android:title="@string/settings_reconnect_wifi" />
+          +
+               </PreferenceCategory>
+ 
+               <PreferenceCategory android:title="@string/settings_language">
+
+          ANDEBR_EOF
+          patch -p1 < /tmp/andebr.patch
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v3
+      - run: chmod +x gradlew && ./gradlew :manager:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: andebr-debug-apk
+          path: manager/build/outputs/apk/debug/*.apk
+          
