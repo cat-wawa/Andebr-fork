@@ -250,4 +250,3 @@ jobs:
         with:
           name: andebr-debug-apk
           path: manager/build/outputs/apk/debug/*.apk
-          
