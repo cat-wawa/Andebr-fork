@@ -245,6 +245,72 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
+      - name: Accept SDK licenses and install CMake/NDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "cmake;3.31.5" "ndk;27.0.12077973" || true
+      - run: chmod +x gradlew && ./gradlew :manager:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: andebr-debug-apk
+          path: manager/build/outputs/apk/debug/*.apk
+l.post { scroll.fullScroll(ScrollView.FOCUS_DOWN) }
+          +    }
+          +
+          +    private fun submit() {
+          +        val cmd = input.text.toString().trim()
+          +        if (cmd.isEmpty()) return
+          +        input.text.clear()
+          +        append("$ $cmd\n")
+          +        Thread {
+          +            val ok = AdbStarter.exec(this, cmd, 6) { append(String(it)) }
+          +            if (!ok) append("[could not reach wireless debugging; is it on and paired?]\n")
+          +        }.start()
+          +    }
+          +}
+          diff -ruN orig/manager/src/main/res/values/strings.xml andebr/manager/src/main/res/values/strings.xml
+          --- orig/manager/src/main/res/values/strings.xml	2026-12-12 07:35:36.859685433 +0000
+          +++ andebr/manager/src/main/res/values/strings.xml	2026-12-12 07:07:22.052172031 +0000
+          @@ -1,5 +1,5 @@
+           <resources>
+          -    <string name="app_name" translatable="false">Shizuku</string>
+          +    <string name="app_name" translatable="false">Andebr</string>
+ 
+               <!-- To translators: you can leave your here -->
+               <string name="translation_contributors" />
+          @@ -166,4 +166,9 @@
+               <string name="dialog_requesting_legacy_message"><![CDATA[<b>%1$s</b> has modern Shizuku support, but it\'s requesting legacy Shizuku. This could because Shizuku is not running, please check in Shizuku app.<p>Legacy Shizuku has been deprecated since March 2019.]]></string>
+               <string name="dialog_requesting_legacy_button_open_shizuku">Open Shizuku</string>
+ 
+          +    <string name="settings_reconnect_wifi">Auto-reconnect on Wi-Fi</string>
+          +    <string name="settings_reconnect_wifi_summary">Restart the service automatically when Wi-Fi connects (needs WRITE_SECURE_SETTINGS, Android 13+)</string>
+          +    <string name="terminal_title">Andebr Terminal</string>
+          +    <string name="terminal_hint">Enter shell command</string>
+          +    <string name="terminal_run">Run</string>
+           </resources>
+          diff -ruN orig/manager/src/main/res/xml/settings.xml andebr/manager/src/main/res/xml/settings.xml
+          --- orig/manager/src/main/res/xml/settings.xml	2026-12-12 07:35:36.859848258 +0000
+          +++ andebr/manager/src/main/res/xml/settings.xml	2026-12-12 07:07:22.081735034 +0000
+          @@ -10,6 +10,12 @@
+                       android:summary="@string/settings_start_on_boot_summary"
+                       android:title="@string/settings_start_on_boot" />
+ 
+          +        <rikka.material.preference.MaterialSwitchPreference
+          +            android:defaultValue="true"
+          +            android:key="reconnect_on_wifi"
+          +            android:summary="@string/settings_reconnect_wifi_summary"
+          +            android:title="@string/settings_reconnect_wifi" />
+          +
+               </PreferenceCategory>
+ 
+               <PreferenceCategory android:title="@string/settings_language">
+
+          ANDEBR_EOF
+          patch -p1 < /tmp/andebr.patch
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
       - run: chmod +x gradlew && ./gradlew :manager:assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
